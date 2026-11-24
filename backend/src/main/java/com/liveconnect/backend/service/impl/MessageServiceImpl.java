@@ -1,4 +1,3 @@
-
 package com.liveconnect.backend.service.impl;
 
 import com.liveconnect.backend.dto.request.SendMessageRequest;
@@ -28,7 +27,10 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 @Service
 public class MessageServiceImpl implements MessageService {
@@ -99,7 +101,7 @@ public class MessageServiceImpl implements MessageService {
 
         Message savedMessage = messageRepository.save(message);
 
-        // Create SENT receipts for all recipients except sender.
+        // Create a SENT receipt for every recipient except the sender.
         List<MessageReceipt> receipts = members.stream()
                 .filter(member ->
                         !member.getUser().getId().equals(sender.getId()))
@@ -119,7 +121,8 @@ public class MessageServiceImpl implements MessageService {
         conversation.setUpdatedAt(now);
         conversationRepository.save(conversation);
 
-        return mapToResponse(savedMessage);
+        // Return the message together with its initial receipt statuses.
+        return mapToResponse(savedMessage, receipts);
     }
 
     // ==========================================
@@ -168,7 +171,33 @@ public class MessageServiceImpl implements MessageService {
                         pageable
                 );
 
-        return messages.map(this::mapToResponse);
+        List<Message> messageList = messages.getContent();
+
+        if (messageList.isEmpty()) {
+            return messages.map(message ->
+                    mapToResponse(message, List.of()));
+        }
+
+        // Fetch all receipts for this page in one query.
+        List<MessageReceipt> allReceipts =
+                messageReceiptRepository.findByMessageIn(messageList);
+
+        // Group receipts by their message ID.
+        Map<UUID, List<MessageReceipt>> receiptsByMessage =
+                allReceipts.stream()
+                        .collect(Collectors.groupingBy(
+                                receipt -> receipt.getMessage().getId()
+                        ));
+
+        // Attach the corresponding receipts to each message.
+        return messages.map(message ->
+                mapToResponse(
+                        message,
+                        receiptsByMessage.getOrDefault(
+                                message.getId(),
+                                List.of()
+                        )
+                ));
     }
 
     // ==========================================
@@ -197,7 +226,6 @@ public class MessageServiceImpl implements MessageService {
                         new RuntimeException(
                                 "You are not a recipient of this message"));
 
-        // Update only SENT receipts.
         // Never downgrade DELIVERED or READ.
         if (receipt.getStatus() == MessageReceiptStatus.SENT) {
 
@@ -209,15 +237,7 @@ public class MessageServiceImpl implements MessageService {
             messageReceiptRepository.save(receipt);
         }
 
-        return MessageStatusResponse.builder()
-                .messageId(message.getId())
-                .conversationId(message.getConversation().getId())
-                .recipientUsername(recipient.getUsername())
-                .senderUsername(message.getSender().getUsername())
-                .status(receipt.getStatus())
-                .deliveredAt(receipt.getDeliveredAt())
-                .readAt(receipt.getReadAt())
-                .build();
+        return mapToStatusResponse(receipt);
     }
 
     // ==========================================
@@ -230,19 +250,16 @@ public class MessageServiceImpl implements MessageService {
             String username,
             UUID conversationId) {
 
-        // Find authenticated user.
         User recipient = userRepository
                 .findByUsername(username)
                 .orElseThrow(() ->
                         new RuntimeException("User not found"));
 
-        // Find conversation.
         Conversation conversation = conversationRepository
                 .findById(conversationId)
                 .orElseThrow(() ->
                         new RuntimeException("Conversation not found"));
 
-        // Verify conversation membership.
         boolean isMember = conversationMemberRepository
                 .findByConversation(conversation)
                 .stream()
@@ -254,7 +271,6 @@ public class MessageServiceImpl implements MessageService {
                     "You are not a member of this conversation");
         }
 
-        // Fetch unread receipts belonging to this recipient.
         List<MessageReceipt> unreadReceipts =
                 messageReceiptRepository.findUnreadReceiptsForConversation(
                         recipient,
@@ -265,12 +281,10 @@ public class MessageServiceImpl implements MessageService {
 
         LocalDateTime now = LocalDateTime.now();
 
-        // Update each receipt.
         for (MessageReceipt receipt : unreadReceipts) {
 
             receipt.setStatus(MessageReceiptStatus.READ);
 
-            // A READ message must also be DELIVERED.
             if (receipt.getDeliveredAt() == null) {
                 receipt.setDeliveredAt(now);
             }
@@ -280,23 +294,8 @@ public class MessageServiceImpl implements MessageService {
 
         messageReceiptRepository.saveAll(unreadReceipts);
 
-        // Create one notification per message for its original sender.
         return unreadReceipts.stream()
-                .map(receipt -> {
-
-                    Message message = receipt.getMessage();
-
-                    return MessageStatusResponse.builder()
-                            .messageId(message.getId())
-                            .conversationId(conversationId)
-                            .recipientUsername(recipient.getUsername())
-                            .senderUsername(
-                                    message.getSender().getUsername())
-                            .status(MessageReceiptStatus.READ)
-                            .deliveredAt(receipt.getDeliveredAt())
-                            .readAt(receipt.getReadAt())
-                            .build();
-                })
+                .map(this::mapToStatusResponse)
                 .toList();
     }
 
@@ -304,20 +303,45 @@ public class MessageServiceImpl implements MessageService {
     // MAP MESSAGE ENTITY TO RESPONSE DTO
     // ==========================================
 
-    private MessageResponse mapToResponse(Message message) {
+    private MessageResponse mapToResponse(
+            Message message,
+            List<MessageReceipt> receipts) {
+
+        List<MessageStatusResponse> receiptResponses =
+                receipts.stream()
+                        .map(this::mapToStatusResponse)
+                        .toList();
 
         return MessageResponse.builder()
                 .id(message.getId())
-                .conversationId(
-                        message.getConversation().getId())
-                .senderId(
-                        message.getSender().getId())
-                .senderUsername(
-                        message.getSender().getUsername())
+                .conversationId(message.getConversation().getId())
+                .senderId(message.getSender().getId())
+                .senderUsername(message.getSender().getUsername())
                 .content(message.getContent())
                 .messageType(message.getMessageType())
                 .createdAt(message.getCreatedAt())
                 .updatedAt(message.getUpdatedAt())
+                .receipts(receiptResponses)
+                .build();
+    }
+
+    // ==========================================
+    // MAP RECEIPT ENTITY TO STATUS RESPONSE DTO
+    // ==========================================
+
+    private MessageStatusResponse mapToStatusResponse(
+            MessageReceipt receipt) {
+
+        Message message = receipt.getMessage();
+
+        return MessageStatusResponse.builder()
+                .messageId(message.getId())
+                .conversationId(message.getConversation().getId())
+                .recipientUsername(receipt.getRecipient().getUsername())
+                .senderUsername(message.getSender().getUsername())
+                .status(receipt.getStatus())
+                .deliveredAt(receipt.getDeliveredAt())
+                .readAt(receipt.getReadAt())
                 .build();
     }
 }

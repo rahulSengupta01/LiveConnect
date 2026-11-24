@@ -1,4 +1,3 @@
-
 "use client";
 
 import {
@@ -12,7 +11,11 @@ import {
 import { Client } from "@stomp/stompjs";
 
 import { Conversation } from "@/types/conversation";
-import { Message } from "@/types/message";
+import {
+    Message,
+    MessageReceipt,
+    MessageReceiptStatus,
+} from "@/types/message";
 
 import { getConversationMessages } from "@/services/messageService";
 
@@ -28,7 +31,6 @@ type ConnectionState =
 
 const WS_URL = process.env.NEXT_PUBLIC_WS_URL;
 
-// Extract username from JWT.
 function getUsernameFromToken(token: string): string | null {
     try {
         const payload = token.split(".")[1];
@@ -50,7 +52,45 @@ function getUsernameFromToken(token: string): string | null {
     }
 }
 
-// Merge messages and remove duplicates.
+// Receipt progression. A receipt must never move backwards.
+const receiptRank: Record<MessageReceiptStatus, number> = {
+    SENT: 0,
+    DELIVERED: 1,
+    READ: 2,
+};
+
+function mergeReceipts(
+    current: MessageReceipt[] = [],
+    incoming: MessageReceipt[] = []
+): MessageReceipt[] {
+    const receiptMap = new Map<string, MessageReceipt>();
+
+    current.forEach((receipt) => {
+        receiptMap.set(
+            receipt.recipientUsername.toLowerCase(),
+            receipt
+        );
+    });
+
+    incoming.forEach((receipt) => {
+        const key = receipt.recipientUsername.toLowerCase();
+        const existing = receiptMap.get(key);
+
+        if (
+            !existing ||
+            receiptRank[receipt.status] >= receiptRank[existing.status]
+        ) {
+            receiptMap.set(key, {
+                ...existing,
+                ...receipt,
+            });
+        }
+    });
+
+    return Array.from(receiptMap.values());
+}
+
+// Merge messages without losing newer receipt statuses.
 function mergeMessages(
     current: Message[],
     incoming: Message[]
@@ -58,7 +98,24 @@ function mergeMessages(
     const messageMap = new Map<string, Message>();
 
     [...current, ...incoming].forEach((message) => {
-        messageMap.set(message.id, message);
+        const existing = messageMap.get(message.id);
+
+        if (!existing) {
+            messageMap.set(message.id, {
+                ...message,
+                receipts: message.receipts ?? [],
+            });
+            return;
+        }
+
+        messageMap.set(message.id, {
+            ...existing,
+            ...message,
+            receipts: mergeReceipts(
+                existing.receipts ?? [],
+                message.receipts ?? []
+            ),
+        });
     });
 
     return Array.from(messageMap.values()).sort(
@@ -66,6 +123,53 @@ function mergeMessages(
             new Date(a.createdAt).getTime() -
             new Date(b.createdAt).getTime()
     );
+}
+
+function mergeMessageStatus(
+    messages: Message[],
+    statusUpdate: MessageReceipt
+): Message[] {
+    return messages.map((message) => {
+        if (message.id !== statusUpdate.messageId) {
+            return message;
+        }
+
+        return {
+            ...message,
+            receipts: mergeReceipts(
+                message.receipts ?? [],
+                [statusUpdate]
+            ),
+        };
+    });
+}
+
+// Determine the WhatsApp-style tick for the sender.
+function getMessageTickStatus(
+    receipts: MessageReceipt[] = []
+): "SENT" | "DELIVERED" | "READ" | null {
+    if (receipts.length === 0) {
+        return null;
+    }
+
+    const allRead = receipts.every(
+        (receipt) => receipt.status === "READ"
+    );
+
+    if (allRead) {
+        return "READ";
+    }
+
+    const allDelivered = receipts.every(
+        (receipt) => receipt.status === "DELIVERED" ||
+            receipt.status === "READ"
+    );
+
+    if (allDelivered) {
+        return "DELIVERED";
+    }
+
+    return "SENT";
 }
 
 export default function ChatWindow({
@@ -161,7 +265,7 @@ export default function ChatWindow({
                     activeConversationId
                 );
 
-                // Subscribe to active conversation messages.
+                // Subscribe to messages in the active conversation.
                 client.subscribe(
                     `/topic/conversation/${activeConversationId}`,
                     (frame) => {
@@ -176,27 +280,67 @@ export default function ChatWindow({
                                 return;
                             }
 
-                            // Add message to UI.
                             setMessages((previous) =>
                                 mergeMessages(previous, [
                                     incomingMessage,
                                 ])
                             );
 
-                            // Check whether message came from another user.
                             const isIncomingMessage =
                                 currentUsername !== null &&
                                 incomingMessage.senderUsername.toLowerCase() !==
                                     currentUsername.toLowerCase();
 
-                            // If the current user is viewing this
-                            // conversation, mark incoming messages READ.
                             if (isIncomingMessage) {
                                 markConversationAsRead();
                             }
                         } catch (err) {
                             console.error(
                                 "Failed to parse WebSocket message:",
+                                err
+                            );
+                        }
+                    }
+                );
+
+                // Subscribe to private receipt updates for messages
+                // originally sent by the currently authenticated user.
+                client.subscribe(
+                    "/user/queue/message-status",
+                    (frame) => {
+                        try {
+                            const statusUpdate: MessageReceipt =
+                                JSON.parse(frame.body);
+
+                            if (
+                                statusUpdate.conversationId !==
+                                activeConversationId
+                            ) {
+                                return;
+                            }
+
+                            if (
+                                currentUsername &&
+                                statusUpdate.senderUsername.toLowerCase() !==
+                                    currentUsername.toLowerCase()
+                            ) {
+                                return;
+                            }
+
+                            setMessages((previous) =>
+                                mergeMessageStatus(
+                                    previous,
+                                    statusUpdate
+                                )
+                            );
+
+                            console.log(
+                                "Message receipt updated:",
+                                statusUpdate
+                            );
+                        } catch (err) {
+                            console.error(
+                                "Failed to parse message status:",
                                 err
                             );
                         }
@@ -233,7 +377,7 @@ export default function ChatWindow({
         clientRef.current = client;
         client.activate();
 
-        // Load messages already stored in PostgreSQL.
+        // Load messages and their receipt statuses from PostgreSQL.
         async function loadHistory() {
             try {
                 const response = await getConversationMessages(
@@ -430,6 +574,10 @@ export default function ChatWindow({
                         message.senderUsername.toLowerCase() ===
                             currentUsername.toLowerCase();
 
+                    const tickStatus = isMine
+                        ? getMessageTickStatus(message.receipts)
+                        : null;
+
                     return (
                         <div
                             key={message.id}
@@ -456,15 +604,45 @@ export default function ChatWindow({
                                     {message.content}
                                 </p>
 
-                                <p
-                                    className={`mt-1 text-right text-[10px] ${
-                                        isMine
-                                            ? "text-blue-100"
-                                            : "text-gray-400"
-                                    }`}
-                                >
-                                    {formatMessageTime(message.createdAt)}
-                                </p>
+                                <div className="mt-1 flex items-center justify-end gap-1">
+                                    <span
+                                        className={`text-[10px] ${
+                                            isMine
+                                                ? "text-blue-100"
+                                                : "text-gray-400"
+                                        }`}
+                                    >
+                                        {formatMessageTime(message.createdAt)}
+                                    </span>
+
+                                    {isMine && tickStatus && (
+                                        <span
+                                            title={
+                                                tickStatus === "READ"
+                                                    ? "Read"
+                                                    : tickStatus === "DELIVERED"
+                                                      ? "Delivered"
+                                                      : "Sent"
+                                            }
+                                            aria-label={
+                                                tickStatus === "READ"
+                                                    ? "Read"
+                                                    : tickStatus === "DELIVERED"
+                                                      ? "Delivered"
+                                                      : "Sent"
+                                            }
+                                            className={`text-sm font-bold leading-none ${
+                                                tickStatus === "READ"
+                                                    ? "text-sky-300"
+                                                    : "text-blue-100"
+                                            }`}
+                                        >
+                                            {tickStatus === "SENT"
+                                                ? "✓"
+                                                : "✓✓"}
+                                        </span>
+                                    )}
+                                </div>
                             </div>
                         </div>
                     );

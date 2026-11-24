@@ -1,4 +1,3 @@
-
 package com.liveconnect.backend.repository;
 
 import com.liveconnect.backend.entity.Message;
@@ -18,6 +17,8 @@ public interface MessageReceiptRepository
         extends JpaRepository<MessageReceipt, UUID> {
 
     List<MessageReceipt> findByMessage(Message message);
+
+    List<MessageReceipt> findByMessageIn(List<Message> messages);
 
     Optional<MessageReceipt> findByMessageAndRecipient(
             Message message,
