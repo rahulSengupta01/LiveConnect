@@ -17,4 +17,9 @@ public interface CallService {
     CallResponse cancelCall(String username, UUID callId);
 
     CallResponse endCall(String username, UUID callId);
+
+    void expireUnansweredCalls();
+
+    // Notify a user about missed calls that haven't been delivered yet.
+    void notifyPendingMissedCalls(String username);
 }

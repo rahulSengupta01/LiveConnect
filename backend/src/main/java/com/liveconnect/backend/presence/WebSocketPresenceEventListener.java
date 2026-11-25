@@ -1,6 +1,8 @@
 
 package com.liveconnect.backend.presence;
 
+import com.liveconnect.backend.service.CallService;
+
 import org.springframework.context.event.EventListener;
 import org.springframework.messaging.simp.stomp.StompHeaderAccessor;
 import org.springframework.stereotype.Component;
@@ -11,10 +13,14 @@ import org.springframework.web.socket.messaging.SessionDisconnectEvent;
 public class WebSocketPresenceEventListener {
 
     private final WebSocketPresenceService presenceService;
+    private final CallService callService;
 
     public WebSocketPresenceEventListener(
-            WebSocketPresenceService presenceService) {
+            WebSocketPresenceService presenceService,
+            CallService callService) {
+
         this.presenceService = presenceService;
+        this.callService = callService;
     }
 
     @EventListener
@@ -37,6 +43,9 @@ public class WebSocketPresenceEventListener {
         );
 
         presenceService.userConnected(username, sessionId);
+
+        // Check for missed calls when the user reconnects.
+        callService.notifyPendingMissedCalls(username);
     }
 
     @EventListener

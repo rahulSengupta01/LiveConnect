@@ -51,6 +51,9 @@ public class Call {
 
     private LocalDateTime endedAt;
 
+    // Null means the missed-call notification has not been sent.
+    private LocalDateTime missedNotificationSentAt;
+
     @UpdateTimestamp
     private LocalDateTime updatedAt;
 }
