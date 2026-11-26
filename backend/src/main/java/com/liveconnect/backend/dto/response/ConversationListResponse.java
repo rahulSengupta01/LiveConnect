@@ -26,4 +26,5 @@ public class ConversationListResponse {
     private LocalDateTime lastMessageTime;
 
     private LocalDateTime updatedAt;
+    private String recipientUsername;
 }

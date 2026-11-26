@@ -1,3 +1,4 @@
+
 package com.liveconnect.backend.service.impl;
 
 import com.liveconnect.backend.dto.response.ConversationListResponse;
@@ -5,6 +6,7 @@ import com.liveconnect.backend.dto.response.ConversationResponse;
 import com.liveconnect.backend.entity.Conversation;
 import com.liveconnect.backend.entity.ConversationMember;
 import com.liveconnect.backend.entity.FriendRequestStatus;
+import com.liveconnect.backend.entity.Message;
 import com.liveconnect.backend.entity.User;
 import com.liveconnect.backend.entity.enums.ConversationType;
 import com.liveconnect.backend.repository.ConversationMemberRepository;
@@ -13,26 +15,19 @@ import com.liveconnect.backend.repository.FriendRequestRepository;
 import com.liveconnect.backend.repository.MessageRepository;
 import com.liveconnect.backend.repository.UserRepository;
 import com.liveconnect.backend.service.ConversationService;
-import java.util.Comparator;
-import java.util.List;
-import com.liveconnect.backend.entity.Message;
-import java.time.LocalDateTime;
-import java.util.Optional;
-
-import org.springframework.transaction.annotation.Transactional;
 
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import com.liveconnect.backend.repository.FriendRequestRepository;
 
 import java.time.LocalDateTime;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Optional;
 
 @Service
 public class ConversationServiceImpl implements ConversationService {
 
     private final FriendRequestRepository friendRequestRepository;
-
     private final UserRepository userRepository;
     private final ConversationRepository conversationRepository;
     private final ConversationMemberRepository conversationMemberRepository;
@@ -51,42 +46,41 @@ public class ConversationServiceImpl implements ConversationService {
         this.friendRequestRepository = friendRequestRepository;
         this.messageRepository = messageRepository;
     }
+
     @Override
-@Transactional(readOnly = true)
-public List<ConversationListResponse> getMyConversations(
-        String username) {
+    @Transactional(readOnly = true)
+    public List<ConversationListResponse> getMyConversations(
+            String username) {
 
-    // 1. Find logged-in user
-    User user = userRepository
-            .findByUsername(username)
-            .orElseThrow(() ->
-                    new RuntimeException("User not found"));
+        // 1. Find logged-in user
+        User user = userRepository
+                .findByUsername(username)
+                .orElseThrow(() ->
+                        new RuntimeException("User not found"));
 
-    // 2. Find all conversations of this user
-    List<ConversationMember> memberships =
-            conversationMemberRepository
-                    .findByUser(user);
+        // 2. Find all conversations of this user
+        List<ConversationMember> memberships =
+                conversationMemberRepository.findByUser(user);
 
-    // 3. Convert conversations to response
-    return memberships.stream()
-            .map(ConversationMember::getConversation)
-            .sorted(
-                    Comparator.comparing(
-                            Conversation::getUpdatedAt,
-                            Comparator.nullsLast(
-                                    Comparator.reverseOrder()
-                            )
-                    )
-            )
-            .map(conversation ->
-                    buildConversationListResponse(
-                            conversation,
-                            user
-                    )
-            )
-            .toList();
-}
-    
+        // 3. Convert conversations to response
+        return memberships.stream()
+                .map(ConversationMember::getConversation)
+                .sorted(
+                        Comparator.comparing(
+                                Conversation::getUpdatedAt,
+                                Comparator.nullsLast(
+                                        Comparator.reverseOrder()
+                                )
+                        )
+                )
+                .map(conversation ->
+                        buildConversationListResponse(
+                                conversation,
+                                user
+                        )
+                )
+                .toList();
+    }
 
     @Override
     @Transactional
@@ -113,20 +107,19 @@ public List<ConversationListResponse> getMyConversations(
             );
         }
 
+        // 4. Check friendship
         boolean areFriends =
-        friendRequestRepository.areFriends(
-                currentUser,
-                otherUser,
-                FriendRequestStatus.ACCEPTED
-        );
+                friendRequestRepository.areFriends(
+                        currentUser,
+                        otherUser,
+                        FriendRequestStatus.ACCEPTED
+                );
 
         if (!areFriends) {
             throw new RuntimeException(
                     "You can only start a conversation with a friend"
             );
         }
-        // We will connect this with FriendRequestRepository
-        // in the next small step.
 
         // 5. Check if conversation already exists
         Conversation existingConversation =
@@ -172,83 +165,88 @@ public List<ConversationListResponse> getMyConversations(
 
         return mapToResponse(savedConversation);
     }
-private ConversationListResponse buildConversationListResponse(
-        Conversation conversation,
-        User currentUser) {
 
-    String name = null;
-    String profilePicture = null;
+    private ConversationListResponse buildConversationListResponse(
+            Conversation conversation,
+            User currentUser) {
 
-    // DIRECT CONVERSATION
-    if (conversation.getType() == ConversationType.DIRECT) {
+        String name = null;
+        String recipientUsername = null;
+        String profilePicture = null;
 
-        List<ConversationMember> members =
-                conversationMemberRepository
-                        .findByConversation(conversation);
+        // DIRECT CONVERSATION
+        if (conversation.getType() == ConversationType.DIRECT) {
 
-        ConversationMember otherMember =
-                members.stream()
-                        .filter(member ->
-                                !member.getUser()
-                                        .getId()
-                                        .equals(currentUser.getId())
-                        )
-                        .findFirst()
-                        .orElse(null);
+            List<ConversationMember> members =
+                    conversationMemberRepository
+                            .findByConversation(conversation);
 
-        if (otherMember != null) {
+            ConversationMember otherMember =
+                    members.stream()
+                            .filter(member ->
+                                    !member.getUser()
+                                            .getId()
+                                            .equals(currentUser.getId())
+                            )
+                            .findFirst()
+                            .orElse(null);
 
-            User otherUser =
-                    otherMember.getUser();
+            if (otherMember != null) {
 
-            name = otherUser.getUsername();
+                User otherUser = otherMember.getUser();
 
-            profilePicture =
-                    otherUser.getProfilePicture();
+                name = otherUser.getUsername();
+
+                // Used by frontend to initiate a call
+                recipientUsername = otherUser.getUsername();
+
+                profilePicture = otherUser.getProfilePicture();
+            }
         }
+
+        // GROUP CONVERSATION
+        if (conversation.getType() == ConversationType.GROUP) {
+
+            name = conversation.getName();
+        }
+
+        // FIND LATEST MESSAGE
+        Optional<Message> latestMessage =
+                messageRepository
+                        .findTopByConversationOrderByCreatedAtDesc(
+                                conversation
+                        );
+
+        String lastMessage = null;
+        String lastMessageSender = null;
+        LocalDateTime lastMessageTime = null;
+
+        if (latestMessage.isPresent()) {
+
+            Message message = latestMessage.get();
+
+            lastMessage = message.getContent();
+
+            lastMessageSender =
+                    message.getSender().getUsername();
+
+            lastMessageTime =
+                    message.getCreatedAt();
+        }
+
+        return ConversationListResponse.builder()
+                .conversationId(conversation.getId())
+                .type(conversation.getType())
+                .name(name)
+                .recipientUsername(recipientUsername)
+                .profilePicture(profilePicture)
+                .lastMessage(lastMessage)
+                .lastMessageSender(lastMessageSender)
+                .lastMessageTime(lastMessageTime)
+                .updatedAt(conversation.getUpdatedAt())
+                .build();
     }
 
-    // GROUP CONVERSATION
-    if (conversation.getType() == ConversationType.GROUP) {
-
-        name = conversation.getName();
-    }
-
-    // FIND LATEST MESSAGE
-    Optional<Message> latestMessage =
-            messageRepository
-                    .findTopByConversationOrderByCreatedAtDesc(
-                            conversation
-                    );
-
-    String lastMessage = null;
-    String lastMessageSender = null;
-    LocalDateTime lastMessageTime = null;
-
-    if (latestMessage.isPresent()) {
-
-        Message message = latestMessage.get();
-
-        lastMessage = message.getContent();
-
-        lastMessageSender =
-                message.getSender().getUsername();
-
-        lastMessageTime =
-                message.getCreatedAt();
-    }
-
-    return ConversationListResponse.builder()
-            .conversationId(conversation.getId())
-            .type(conversation.getType())
-            .name(name)
-            .profilePicture(profilePicture)
-            .lastMessage(lastMessage)
-            .lastMessageSender(lastMessageSender)
-            .lastMessageTime(lastMessageTime)
-            .updatedAt(conversation.getUpdatedAt())
-            .build();
-}
     private Conversation findExistingDirectConversation(
             User user1,
             User user2) {
@@ -256,14 +254,11 @@ private ConversationListResponse buildConversationListResponse(
         List<ConversationMember> user1Conversations =
                 conversationMemberRepository.findByUser(user1);
 
-        for (ConversationMember member :
-                user1Conversations) {
+        for (ConversationMember member : user1Conversations) {
 
-            Conversation conversation =
-                    member.getConversation();
+            Conversation conversation = member.getConversation();
 
-            if (conversation.getType()
-                    != ConversationType.DIRECT) {
+            if (conversation.getType() != ConversationType.DIRECT) {
                 continue;
             }
 
@@ -280,7 +275,8 @@ private ConversationListResponse buildConversationListResponse(
                             .anyMatch(m ->
                                     m.getUser()
                                             .getId()
-                                            .equals(user2.getId()));
+                                            .equals(user2.getId())
+                            );
 
             if (containsUser2) {
                 return conversation;

@@ -1,7 +1,13 @@
 
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+    useCallback,
+    useEffect,
+    useRef,
+    useState,
+} from "react";
+
 import { useRouter } from "next/navigation";
 import { Client } from "@stomp/stompjs";
 
@@ -14,9 +20,20 @@ import ChatWindow from "@/components/chat/ChatWindow";
 import { Conversation } from "@/types/conversation";
 import { Message } from "@/types/message";
 
+import {
+    CallNotification,
+    CallResponse,
+} from "@/types/call";
+
+import {
+    initiateCall,
+    acceptCall,
+    rejectCall,
+} from "@/services/callService";
+
 const WS_URL = process.env.NEXT_PUBLIC_WS_URL;
 
-// Extract the authenticated username from the JWT subject.
+// Extract authenticated username from JWT.
 function getUsernameFromToken(token: string): string | null {
     try {
         const payload = token.split(".")[1];
@@ -32,6 +49,7 @@ function getUsernameFromToken(token: string): string | null {
         return typeof decoded.sub === "string"
             ? decoded.sub
             : null;
+
     } catch (error) {
         console.error("Unable to decode JWT:", error);
         return null;
@@ -39,6 +57,7 @@ function getUsernameFromToken(token: string): string | null {
 }
 
 export default function ChatPage() {
+
     const router = useRouter();
 
     const {
@@ -48,40 +67,78 @@ export default function ChatPage() {
         logout,
     } = useAuth();
 
-    const [conversations, setConversations] = useState<Conversation[]>([]);
+    // -----------------------------------------
+    // Conversation state
+    // -----------------------------------------
+
+    const [conversations, setConversations] =
+        useState<Conversation[]>([]);
+
     const [selectedConversation, setSelectedConversation] =
         useState<Conversation | null>(null);
 
     const [loading, setLoading] = useState(true);
-    const [error, setError] = useState<string | null>(null);
+
+    const [error, setError] =
+        useState<string | null>(null);
+
+    // -----------------------------------------
+    // Call state
+    // -----------------------------------------
+
+    const [incomingCall, setIncomingCall] =
+        useState<CallNotification | null>(null);
+
+    const [callMessage, setCallMessage] =
+        useState<string | null>(null);
+
+    const [callLoading, setCallLoading] =
+        useState(false);
 
     // Prevent duplicate delivery acknowledgements.
-    const acknowledgedMessagesRef = useRef<Set<string>>(new Set());
+    const acknowledgedMessagesRef =
+        useRef<Set<string>>(new Set());
 
     const currentUsername = token
         ? getUsernameFromToken(token)
         : null;
 
-    // Redirect unauthenticated users.
+    // -----------------------------------------
+    // Authentication redirect
+    // -----------------------------------------
+
     useEffect(() => {
+
         if (!authLoading && !isAuthenticated) {
             router.replace("/login");
         }
+
     }, [authLoading, isAuthenticated, router]);
 
-    // Load conversations.
+    // -----------------------------------------
+    // Load conversations
+    // -----------------------------------------
+
     useEffect(() => {
-        if (authLoading || !isAuthenticated || !token) return;
+
+        if (authLoading || !isAuthenticated || !token) {
+            return;
+        }
 
         const activeToken = token;
+
         let cancelled = false;
 
         async function fetchConversations() {
+
             try {
+
                 setLoading(true);
                 setError(null);
 
-                const data = await getMyConversations(activeToken);
+                const data = await getMyConversations(
+                    activeToken
+                );
 
                 if (cancelled) return;
 
@@ -90,7 +147,9 @@ export default function ChatPage() {
                 setSelectedConversation(
                     data.length > 0 ? data[0] : null
                 );
+
             } catch (err) {
+
                 if (cancelled) return;
 
                 setError(
@@ -98,7 +157,9 @@ export default function ChatPage() {
                         ? err.message
                         : "Failed to load conversations."
                 );
+
             } finally {
+
                 if (!cancelled) {
                     setLoading(false);
                 }
@@ -110,30 +171,41 @@ export default function ChatPage() {
         return () => {
             cancelled = true;
         };
+
     }, [authLoading, isAuthenticated, token]);
 
-    // Update the sidebar when a message arrives.
+    // -----------------------------------------
+    // Update conversation sidebar
+    // -----------------------------------------
+
     const handleConversationUpdate = useCallback(
         (message: Message) => {
-            setConversations((previous) => {
-                const updated = previous.map((conversation) => {
-                    if (
-                        conversation.conversationId !==
-                        message.conversationId
-                    ) {
-                        return conversation;
-                    }
 
-                    return {
-                        ...conversation,
-                        lastMessage: message.content,
-                        lastMessageSender: message.senderUsername,
-                        lastMessageTime: message.createdAt,
-                        updatedAt: message.createdAt,
-                    };
-                });
+            setConversations((previous) => {
+
+                const updated = previous.map(
+                    (conversation) => {
+
+                        if (
+                            conversation.conversationId !==
+                            message.conversationId
+                        ) {
+                            return conversation;
+                        }
+
+                        return {
+                            ...conversation,
+                            lastMessage: message.content,
+                            lastMessageSender:
+                                message.senderUsername,
+                            lastMessageTime: message.createdAt,
+                            updatedAt: message.createdAt,
+                        };
+                    }
+                );
 
                 return updated.sort((a, b) => {
+
                     const timeA = new Date(
                         a.lastMessageTime || a.updatedAt
                     ).getTime();
@@ -147,9 +219,11 @@ export default function ChatPage() {
             });
 
             setSelectedConversation((current) => {
+
                 if (
                     !current ||
-                    current.conversationId !== message.conversationId
+                    current.conversationId !==
+                    message.conversationId
                 ) {
                     return current;
                 }
@@ -157,38 +231,260 @@ export default function ChatPage() {
                 return {
                     ...current,
                     lastMessage: message.content,
-                    lastMessageSender: message.senderUsername,
+                    lastMessageSender:
+                        message.senderUsername,
                     lastMessageTime: message.createdAt,
                     updatedAt: message.createdAt,
                 };
             });
+
         },
         []
     );
 
-    // One user-level WebSocket connection.
-    // This connection owns DELIVERY acknowledgements.
+    // -----------------------------------------
+    // Start audio call
+    // -----------------------------------------
+
+    const handleStartAudioCall = useCallback(
+        async (recipientUsername: string) => {
+
+            if (!token || callLoading) return;
+
+            try {
+
+                setCallLoading(true);
+                setCallMessage(null);
+
+                const response: CallResponse =
+                    await initiateCall(token, {
+                        recipientUsername,
+                        callType: "AUDIO",
+                    });
+
+                console.log(
+                    "[CALL INITIATED]",
+                    response
+                );
+
+                if (response.status === "MISSED") {
+
+                    setCallMessage(
+                        `${recipientUsername} is offline. Your call has been recorded as missed.`
+                    );
+
+                    return;
+                }
+
+                if (response.status === "RINGING") {
+
+                    setCallMessage(
+                        `Calling ${recipientUsername}...`
+                    );
+
+                    return;
+                }
+
+                setCallMessage(
+                    `Call status: ${response.status}`
+                );
+
+            } catch (err) {
+
+                console.error(
+                    "Unable to initiate call:",
+                    err
+                );
+
+                setCallMessage(
+                    err instanceof Error
+                        ? err.message
+                        : "Unable to start the call."
+                );
+
+            } finally {
+
+                setCallLoading(false);
+            }
+
+        },
+        [token, callLoading]
+    );
+
+    // -----------------------------------------
+    // Accept incoming call
+    // -----------------------------------------
+
+    const handleAcceptCall = useCallback(
+        async () => {
+
+            if (!token || !incomingCall) return;
+
+            const call = incomingCall.call;
+
+            if (!call || !call.callId) {
+
+                console.error(
+                    "Cannot accept call: callId missing",
+                    incomingCall
+                );
+
+                setCallMessage(
+                    "Unable to accept call: invalid call information."
+                );
+
+                return;
+            }
+
+            const callId = call.callId;
+
+            console.log(
+                "[ACCEPT CALL]",
+                callId
+            );
+
+            try {
+
+                setCallLoading(true);
+
+                const response: CallResponse =
+                    await acceptCall(token, callId);
+
+                console.log(
+                    "[CALL ACCEPTED]",
+                    response
+                );
+
+                setCallMessage(
+                    `You accepted ${response.callerUsername}'s call.`
+                );
+
+                setIncomingCall(null);
+
+            } catch (err) {
+
+                console.error(
+                    "Failed to accept call:",
+                    err
+                );
+
+                setCallMessage(
+                    err instanceof Error
+                        ? err.message
+                        : "Unable to accept the call."
+                );
+
+            } finally {
+
+                setCallLoading(false);
+            }
+
+        },
+        [token, incomingCall]
+    );
+
+    // -----------------------------------------
+    // Reject incoming call
+    // -----------------------------------------
+
+    const handleRejectCall = useCallback(
+        async () => {
+
+            if (!token || !incomingCall) return;
+
+            const call = incomingCall.call;
+
+            if (!call || !call.callId) {
+
+                console.error(
+                    "Cannot reject call: callId missing",
+                    incomingCall
+                );
+
+                setCallMessage(
+                    "Unable to reject call: invalid call information."
+                );
+
+                return;
+            }
+
+            const callId = call.callId;
+
+            console.log(
+                "[REJECT CALL]",
+                callId
+            );
+
+            try {
+
+                setCallLoading(true);
+
+                const response: CallResponse =
+                    await rejectCall(token, callId);
+
+                console.log(
+                    "[CALL REJECTED]",
+                    response
+                );
+
+                setCallMessage(
+                    "You rejected the incoming call."
+                );
+
+                setIncomingCall(null);
+
+            } catch (err) {
+
+                console.error(
+                    "Failed to reject call:",
+                    err
+                );
+
+                setCallMessage(
+                    err instanceof Error
+                        ? err.message
+                        : "Unable to reject the call."
+                );
+
+            } finally {
+
+                setCallLoading(false);
+            }
+
+        },
+        [token, incomingCall]
+    );
+
+    // -----------------------------------------
+    // Personal WebSocket connection
+    // -----------------------------------------
+
     useEffect(() => {
+
         if (!token || !isAuthenticated) return;
 
         let cancelled = false;
 
         const client = new Client({
-            brokerURL: WS_URL || "ws://localhost:8080/ws",
+
+            brokerURL:
+                WS_URL || "ws://localhost:8080/ws",
 
             connectHeaders: {
                 Authorization: `Bearer ${token}`,
             },
 
             reconnectDelay: 5000,
+
             heartbeatIncoming: 10000,
             heartbeatOutgoing: 10000,
 
             onConnect: () => {
+
                 if (cancelled) return;
 
                 console.log(
-                    "Connected to personal conversation updates"
+                    "Connected to personal WebSocket"
                 );
 
                 console.log(
@@ -196,24 +492,28 @@ export default function ChatPage() {
                     currentUsername
                 );
 
+                // -----------------------------------------
+                // 1. Conversation updates and delivery ACKs
+                // -----------------------------------------
+
                 client.subscribe(
                     "/user/queue/conversation-updates",
                     (frame) => {
+
                         try {
-                            const message: Message = JSON.parse(
-                                frame.body
-                            );
+
+                            const message: Message =
+                                JSON.parse(frame.body);
 
                             console.log(
                                 "Personal conversation update:",
                                 message
                             );
 
-                            // Ignore messages sent by the current user.
                             const isIncomingMessage =
                                 currentUsername !== null &&
                                 message.senderUsername.toLowerCase() !==
-                                    currentUsername.toLowerCase();
+                                currentUsername.toLowerCase();
 
                             // Acknowledge only incoming messages.
                             if (
@@ -222,11 +522,16 @@ export default function ChatPage() {
                                     message.id
                                 )
                             ) {
+
                                 client.publish({
-                                    destination: "/app/chat.delivered",
+
+                                    destination:
+                                        "/app/chat.delivered",
+
                                     body: JSON.stringify({
                                         messageId: message.id,
                                     }),
+
                                 });
 
                                 acknowledgedMessagesRef.current.add(
@@ -239,11 +544,150 @@ export default function ChatPage() {
                                 );
                             }
 
-                            // Update sidebar.
                             handleConversationUpdate(message);
+
                         } catch (err) {
+
                             console.error(
                                 "Invalid conversation update:",
+                                err
+                            );
+                        }
+                    }
+                );
+
+                // -----------------------------------------
+                // 2. Incoming call notifications
+                // -----------------------------------------
+
+                client.subscribe(
+                    "/user/queue/call-events",
+                    (frame) => {
+
+                        try {
+
+                            const notification: CallNotification =
+                                JSON.parse(frame.body);
+
+                            console.log(
+                                "[CALL EVENT RECEIVED]",
+                                JSON.stringify(
+                                    notification,
+                                    null,
+                                    2
+                                )
+                            );
+
+                            // Backend notification structure:
+                            // {
+                            //   event: "INCOMING_CALL",
+                            //   call: {
+                            //      callId: "...",
+                            //      callerUsername: "...",
+                            //      recipientUsername: "...",
+                            //      callType: "AUDIO",
+                            //      status: "RINGING"
+                            //   }
+                            // }
+
+                            const call = notification.call;
+
+                            if (
+                                !call ||
+                                !call.callId
+                            ) {
+
+                                console.error(
+                                    "Invalid call notification: callId missing",
+                                    notification
+                                );
+
+                                return;
+                            }
+
+                            switch (notification.event) {
+
+                                case "INCOMING_CALL":
+
+                                    console.log(
+                                        "Incoming call ID:",
+                                        call.callId
+                                    );
+
+                                    setIncomingCall(notification);
+
+                                    setCallMessage(
+                                        `Incoming call from ${call.callerUsername}`
+                                    );
+
+                                    break;
+
+                                case "CALL_ACCEPTED":
+
+                                    setCallMessage(
+                                        `${call.recipientUsername} accepted your call.`
+                                    );
+
+                                    break;
+
+                                case "CALL_REJECTED":
+
+                                    setCallMessage(
+                                        `${call.recipientUsername} rejected your call.`
+                                    );
+
+                                    break;
+
+                                case "CALL_CANCELLED":
+
+                                    setCallMessage(
+                                        "The caller cancelled the call."
+                                    );
+
+                                    setIncomingCall(null);
+
+                                    break;
+
+                                case "CALL_ENDED":
+
+                                    setCallMessage(
+                                        "The call has ended."
+                                    );
+
+                                    setIncomingCall(null);
+
+                                    break;
+
+                                case "CALL_MISSED":
+
+                                    setCallMessage(
+                                        `You missed a call from ${call.callerUsername}.`
+                                    );
+
+                                    setIncomingCall(null);
+
+                                    break;
+
+                                case "CALL_NO_ANSWER":
+
+                                    setCallMessage(
+                                        "The recipient did not answer your call."
+                                    );
+
+                                    break;
+
+                                default:
+
+                                    console.log(
+                                        "Unhandled call event:",
+                                        notification.event
+                                    );
+                            }
+
+                        } catch (err) {
+
+                            console.error(
+                                "Failed to parse call notification:",
                                 err
                             );
                         }
@@ -252,6 +696,7 @@ export default function ChatPage() {
             },
 
             onStompError: (frame) => {
+
                 console.error(
                     "Personal WebSocket STOMP error:",
                     frame.headers["message"],
@@ -260,19 +705,31 @@ export default function ChatPage() {
             },
 
             onWebSocketError: (event) => {
+
                 console.error(
                     "Personal WebSocket error:",
                     event
                 );
             },
+
+            onWebSocketClose: () => {
+
+                console.log(
+                    "Personal WebSocket disconnected"
+                );
+            },
+
         });
 
         client.activate();
 
         return () => {
+
             cancelled = true;
+
             void client.deactivate();
         };
+
     }, [
         token,
         isAuthenticated,
@@ -280,7 +737,16 @@ export default function ChatPage() {
         handleConversationUpdate,
     ]);
 
-    if (authLoading || !isAuthenticated || !token) {
+    // -----------------------------------------
+    // Authentication loading state
+    // -----------------------------------------
+
+    if (
+        authLoading ||
+        !isAuthenticated ||
+        !token
+    ) {
+
         return (
             <div className="flex h-screen items-center justify-center">
                 Loading LiveConnect...
@@ -288,37 +754,138 @@ export default function ChatPage() {
         );
     }
 
+    // -----------------------------------------
+    // Main UI
+    // -----------------------------------------
+
     return (
+
         <main className="relative flex h-screen overflow-hidden bg-white">
 
             {/* Sidebar */}
+
             <div className="w-full shrink-0 md:w-[360px]">
+
                 <ChatSidebar
                     conversations={conversations}
+
                     selectedConversationId={
                         selectedConversation?.conversationId ?? null
                     }
-                    onSelectConversation={setSelectedConversation}
+
+                    onSelectConversation={
+                        setSelectedConversation
+                    }
+
                     loading={loading}
+
                     error={error}
                 />
+
             </div>
 
             {/* Chat window */}
+
             <div className="hidden min-w-0 flex-1 md:block">
+
                 <ChatWindow
                     conversation={selectedConversation}
+
                     token={token}
+
+                    onStartAudioCall={
+                        handleStartAudioCall
+                    }
+
+                    isCallLoading={callLoading}
                 />
+
             </div>
 
+            {/* Call notification */}
+
+            {(incomingCall || callMessage) && (
+
+                <div className="absolute right-5 top-20 z-30 w-80 rounded-xl border border-gray-200 bg-white p-4 shadow-xl">
+
+                    {incomingCall ? (
+
+                        <>
+
+                            <div className="flex items-center gap-3">
+
+                                <div className="flex h-11 w-11 items-center justify-center rounded-full bg-green-100 text-xl">
+                                    📞
+                                </div>
+
+                                <div>
+
+                                    <p className="font-semibold text-gray-900">
+                                        Incoming {incomingCall.call.callType.toLowerCase()} call
+                                    </p>
+
+                                    <p className="text-sm text-gray-600">
+                                        {incomingCall.call.callerUsername} is calling you.
+                                    </p>
+
+                                </div>
+
+                            </div>
+
+                            <div className="mt-4 flex gap-3">
+
+                                <button
+                                    onClick={handleAcceptCall}
+                                    disabled={callLoading}
+                                    className="flex-1 rounded-lg bg-green-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-green-700 disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                    {callLoading ? "Please wait..." : "Accept"}
+                                </button>
+
+                                <button
+                                    onClick={handleRejectCall}
+                                    disabled={callLoading}
+                                    className="flex-1 rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                    {callLoading ? "Please wait..." : "Reject"}
+                                </button>
+
+                            </div>
+
+                        </>
+
+                    ) : (
+
+                        <div className="flex items-start justify-between gap-3">
+
+                            <p className="text-sm text-gray-700">
+                                {callMessage}
+                            </p>
+
+                            <button
+                                onClick={() => setCallMessage(null)}
+                                className="text-gray-400 transition hover:text-gray-700"
+                                aria-label="Dismiss notification"
+                            >
+                                ✕
+                            </button>
+
+                        </div>
+
+                    )}
+
+                </div>
+
+            )}
+
             {/* Logout */}
+
             <button
                 onClick={() => {
                     logout();
                     router.replace("/login");
                 }}
-                className="absolute right-5 top-5 z-10 rounded-lg bg-red-500 px-4 py-2 text-sm font-medium text-white hover:bg-red-600"
+                className="absolute right-5 top-5 z-10 rounded-lg bg-red-500 px-4 py-2 text-sm font-medium text-white transition hover:bg-red-600"
             >
                 Logout
             </button>

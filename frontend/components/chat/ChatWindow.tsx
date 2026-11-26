@@ -1,3 +1,4 @@
+
 "use client";
 
 import {
@@ -22,6 +23,8 @@ import { getConversationMessages } from "@/services/messageService";
 interface ChatWindowProps {
     conversation: Conversation | null;
     token: string;
+    onStartAudioCall: (recipientUsername: string) => void;
+    isCallLoading: boolean;
 }
 
 type ConnectionState =
@@ -161,7 +164,8 @@ function getMessageTickStatus(
     }
 
     const allDelivered = receipts.every(
-        (receipt) => receipt.status === "DELIVERED" ||
+        (receipt) =>
+            receipt.status === "DELIVERED" ||
             receipt.status === "READ"
     );
 
@@ -175,6 +179,8 @@ function getMessageTickStatus(
 export default function ChatWindow({
     conversation,
     token,
+    onStartAudioCall,
+    isCallLoading,
 }: ChatWindowProps) {
     const conversationId =
         conversation?.conversationId ?? null;
@@ -193,6 +199,16 @@ export default function ChatWindow({
     const bottomRef = useRef<HTMLDivElement | null>(null);
 
     const currentUsername = getUsernameFromToken(token);
+
+    const recipientUsername =
+        conversation?.recipientUsername ?? null;
+
+    const canStartAudioCall =
+        conversation?.type === "DIRECT" &&
+        !!recipientUsername &&
+        !!currentUsername &&
+        recipientUsername.toLowerCase() !==
+            currentUsername.toLowerCase();
 
     // Mark all incoming messages in the current conversation as READ.
     const markConversationAsRead = useCallback(() => {
@@ -524,24 +540,93 @@ export default function ChatWindow({
                     </div>
                 </div>
 
-                <div className="flex items-center gap-2 text-xs">
-                    <span
-                        className={`h-2 w-2 rounded-full ${
-                            connectionState === "connected"
-                                ? "bg-green-500"
-                                : connectionState === "connecting"
-                                  ? "bg-yellow-500"
-                                  : "bg-red-500"
-                        }`}
-                    />
+                <div className="flex items-center gap-4">
 
-                    <span className="text-gray-500">
-                        {connectionState === "connected"
-                            ? "Connected"
-                            : connectionState === "connecting"
-                              ? "Connecting..."
-                              : "Disconnected"}
-                    </span>
+                    {/* Audio call button — only for valid direct conversations */}
+                    {canStartAudioCall && (
+                        <button
+                            type="button"
+                            onClick={() => {
+                                if (
+                                    !isCallLoading &&
+                                    recipientUsername
+                                ) {
+                                    onStartAudioCall(recipientUsername);
+                                }
+                            }}
+                            disabled={isCallLoading}
+                            title={
+                                isCallLoading
+                                    ? "Starting call..."
+                                    : "Start audio call"
+                            }
+                            aria-label={
+                                isCallLoading
+                                    ? "Starting audio call"
+                                    : "Start audio call"
+                            }
+                            className="flex h-10 w-10 items-center justify-center rounded-full bg-green-100 text-green-700 transition hover:bg-green-200 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                            {isCallLoading ? (
+                                <svg
+                                    className="h-5 w-5 animate-spin"
+                                    xmlns="http://www.w3.org/2000/svg"
+                                    fill="none"
+                                    viewBox="0 0 24 24"
+                                >
+                                    <circle
+                                        className="opacity-25"
+                                        cx="12"
+                                        cy="12"
+                                        r="10"
+                                        stroke="currentColor"
+                                        strokeWidth="4"
+                                    />
+                                    <path
+                                        className="opacity-75"
+                                        fill="currentColor"
+                                        d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"
+                                    />
+                                </svg>
+                            ) : (
+                                <svg
+                                    xmlns="http://www.w3.org/2000/svg"
+                                    fill="none"
+                                    viewBox="0 0 24 24"
+                                    strokeWidth={1.8}
+                                    stroke="currentColor"
+                                    className="h-5 w-5"
+                                >
+                                    <path
+                                        strokeLinecap="round"
+                                        strokeLinejoin="round"
+                                        d="M2.25 6.75c0 8.284 6.716 15 15 15h2.25a2.25 2.25 0 002.25-2.25v-1.372c0-.516-.351-.966-.852-1.091l-4.423-1.106a1.125 1.125 0 00-1.173.417l-.97 1.293a1.125 1.125 0 01-1.21.38 12.035 12.035 0 01-7.21-7.21 1.125 1.125 0 01.38-1.21l1.293-.97a1.125 1.125 0 00.417-1.173L7.896 3.035a1.125 1.125 0 00-1.091-.852H5.25A2.25 2.25 0 003 4.433v2.317z"
+                                    />
+                                </svg>
+                            )}
+                        </button>
+                    )}
+
+                    {/* Existing connection status */}
+                    <div className="flex items-center gap-2 text-xs">
+                        <span
+                            className={`h-2 w-2 rounded-full ${
+                                connectionState === "connected"
+                                    ? "bg-green-500"
+                                    : connectionState === "connecting"
+                                      ? "bg-yellow-500"
+                                      : "bg-red-500"
+                            }`}
+                        />
+
+                        <span className="text-gray-500">
+                            {connectionState === "connected"
+                                ? "Connected"
+                                : connectionState === "connecting"
+                                  ? "Connecting..."
+                                  : "Disconnected"}
+                        </span>
+                    </div>
                 </div>
             </header>
 
