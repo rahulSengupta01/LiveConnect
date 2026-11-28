@@ -29,7 +29,11 @@ import {
     initiateCall,
     acceptCall,
     rejectCall,
+    cancelCall,
+    endCall,
 } from "@/services/callService";
+
+import { useWebRTCAudioCall } from "@/hooks/useWebRTCAudioCall";
 
 const WS_URL = process.env.NEXT_PUBLIC_WS_URL;
 
@@ -89,11 +93,32 @@ export default function ChatPage() {
     const [incomingCall, setIncomingCall] =
         useState<CallNotification | null>(null);
 
+    const [activeCall, setActiveCall] =
+        useState<CallResponse | null>(null);
+
     const [callMessage, setCallMessage] =
         useState<string | null>(null);
 
     const [callLoading, setCallLoading] =
         useState(false);
+
+    // -----------------------------------------
+    // WebRTC audio hook
+    // -----------------------------------------
+
+    const {
+        callState,
+        remoteStream,
+        isMuted,
+        error: webRTCError,
+        startOutgoingAudio,
+        prepareIncomingAudio,
+        toggleMute,
+        cleanup,
+    } = useWebRTCAudioCall(token);
+
+    const remoteAudioRef =
+        useRef<HTMLAudioElement | null>(null);
 
     // Prevent duplicate delivery acknowledgements.
     const acknowledgedMessagesRef =
@@ -102,6 +127,33 @@ export default function ChatPage() {
     const currentUsername = token
         ? getUsernameFromToken(token)
         : null;
+
+    // -----------------------------------------
+    // Attach remote WebRTC audio stream
+    // -----------------------------------------
+
+    useEffect(() => {
+
+        const audioElement = remoteAudioRef.current;
+
+        if (!audioElement) return;
+
+        audioElement.srcObject = remoteStream ?? null;
+
+        if (remoteStream) {
+            audioElement.play().catch((err) => {
+                console.error(
+                    "Remote audio playback failed:",
+                    err
+                );
+            });
+        }
+
+        return () => {
+            audioElement.srcObject = null;
+        };
+
+    }, [remoteStream]);
 
     // -----------------------------------------
     // Authentication redirect
@@ -249,7 +301,7 @@ export default function ChatPage() {
     const handleStartAudioCall = useCallback(
         async (recipientUsername: string) => {
 
-            if (!token || callLoading) return;
+            if (!token || callLoading || activeCall) return;
 
             try {
 
@@ -277,6 +329,8 @@ export default function ChatPage() {
                 }
 
                 if (response.status === "RINGING") {
+
+                    setActiveCall(response);
 
                     setCallMessage(
                         `Calling ${recipientUsername}...`
@@ -308,7 +362,7 @@ export default function ChatPage() {
             }
 
         },
-        [token, callLoading]
+        [token, callLoading, activeCall]
     );
 
     // -----------------------------------------
@@ -318,7 +372,7 @@ export default function ChatPage() {
     const handleAcceptCall = useCallback(
         async () => {
 
-            if (!token || !incomingCall) return;
+            if (!token || !incomingCall || activeCall) return;
 
             const call = incomingCall.call;
 
@@ -347,6 +401,11 @@ export default function ChatPage() {
 
                 setCallLoading(true);
 
+                // IMPORTANT:
+                // Prepare microphone and peer connection BEFORE
+                // notifying the backend that the call is accepted.
+                await prepareIncomingAudio(callId);
+
                 const response: CallResponse =
                     await acceptCall(token, callId);
 
@@ -355,8 +414,10 @@ export default function ChatPage() {
                     response
                 );
 
+                setActiveCall(response);
+
                 setCallMessage(
-                    `You accepted ${response.callerUsername}'s call.`
+                    `Connecting to ${response.callerUsername}...`
                 );
 
                 setIncomingCall(null);
@@ -367,6 +428,8 @@ export default function ChatPage() {
                     "Failed to accept call:",
                     err
                 );
+
+                cleanup();
 
                 setCallMessage(
                     err instanceof Error
@@ -380,7 +443,13 @@ export default function ChatPage() {
             }
 
         },
-        [token, incomingCall]
+        [
+            token,
+            incomingCall,
+            activeCall,
+            prepareIncomingAudio,
+            cleanup,
+        ]
     );
 
     // -----------------------------------------
@@ -433,6 +502,8 @@ export default function ChatPage() {
 
                 setIncomingCall(null);
 
+                cleanup();
+
             } catch (err) {
 
                 console.error(
@@ -452,7 +523,66 @@ export default function ChatPage() {
             }
 
         },
-        [token, incomingCall]
+        [token, incomingCall, cleanup]
+    );
+
+    // -----------------------------------------
+    // End or cancel active call
+    // -----------------------------------------
+
+    const handleEndCall = useCallback(
+        async () => {
+
+            if (!token || !activeCall) return;
+
+            try {
+
+                setCallLoading(true);
+
+                if (activeCall.status === "RINGING") {
+
+                    await cancelCall(
+                        token,
+                        activeCall.callId
+                    );
+
+                } else if (activeCall.status === "ACCEPTED") {
+
+                    await endCall(
+                        token,
+                        activeCall.callId
+                    );
+                }
+
+                console.log("[CALL ENDED BY CURRENT USER]");
+
+                setCallMessage("Call ended.");
+
+                setActiveCall(null);
+                setIncomingCall(null);
+
+                cleanup();
+
+            } catch (err) {
+
+                console.error(
+                    "Unable to end call:",
+                    err
+                );
+
+                setCallMessage(
+                    err instanceof Error
+                        ? err.message
+                        : "Unable to end the call."
+                );
+
+            } finally {
+
+                setCallLoading(false);
+            }
+
+        },
+        [token, activeCall, cleanup]
     );
 
     // -----------------------------------------
@@ -578,18 +708,6 @@ export default function ChatPage() {
                                 )
                             );
 
-                            // Backend notification structure:
-                            // {
-                            //   event: "INCOMING_CALL",
-                            //   call: {
-                            //      callId: "...",
-                            //      callerUsername: "...",
-                            //      recipientUsername: "...",
-                            //      callType: "AUDIO",
-                            //      status: "RINGING"
-                            //   }
-                            // }
-
                             const call = notification.call;
 
                             if (
@@ -622,19 +740,51 @@ export default function ChatPage() {
 
                                     break;
 
-                                case "CALL_ACCEPTED":
+                                case "CALL_ACCEPTED": {
+
+                                    setActiveCall(call);
 
                                     setCallMessage(
-                                        `${call.recipientUsername} accepted your call.`
+                                        `${call.recipientUsername} accepted your call. Connecting...`
                                     );
 
+                                    // Only the caller creates the OFFER.
+                                    if (
+                                        currentUsername &&
+                                        call.callerUsername.toLowerCase() ===
+                                        currentUsername.toLowerCase()
+                                    ) {
+
+                                        void startOutgoingAudio(
+                                            call.callId
+                                        ).catch((err) => {
+
+                                            console.error(
+                                                "Unable to start WebRTC audio:",
+                                                err
+                                            );
+
+                                            setCallMessage(
+                                                err instanceof Error
+                                                    ? err.message
+                                                    : "Unable to establish the audio connection."
+                                            );
+                                        });
+                                    }
+
                                     break;
+                                }
 
                                 case "CALL_REJECTED":
 
                                     setCallMessage(
                                         `${call.recipientUsername} rejected your call.`
                                     );
+
+                                    setActiveCall(null);
+                                    setIncomingCall(null);
+
+                                    cleanup();
 
                                     break;
 
@@ -645,6 +795,9 @@ export default function ChatPage() {
                                     );
 
                                     setIncomingCall(null);
+                                    setActiveCall(null);
+
+                                    cleanup();
 
                                     break;
 
@@ -655,6 +808,9 @@ export default function ChatPage() {
                                     );
 
                                     setIncomingCall(null);
+                                    setActiveCall(null);
+
+                                    cleanup();
 
                                     break;
 
@@ -665,6 +821,9 @@ export default function ChatPage() {
                                     );
 
                                     setIncomingCall(null);
+                                    setActiveCall(null);
+
+                                    cleanup();
 
                                     break;
 
@@ -673,6 +832,10 @@ export default function ChatPage() {
                                     setCallMessage(
                                         "The recipient did not answer your call."
                                     );
+
+                                    setActiveCall(null);
+
+                                    cleanup();
 
                                     break;
 
@@ -735,6 +898,8 @@ export default function ChatPage() {
         isAuthenticated,
         currentUsername,
         handleConversationUpdate,
+        startOutgoingAudio,
+        cleanup,
     ]);
 
     // -----------------------------------------
@@ -802,7 +967,15 @@ export default function ChatPage() {
 
             </div>
 
-            {/* Call notification */}
+            {/* Remote audio element */}
+
+            <audio
+                ref={remoteAudioRef}
+                autoPlay
+                playsInline
+            />
+
+            {/* Incoming call / status notification */}
 
             {(incomingCall || callMessage) && (
 
@@ -836,7 +1009,7 @@ export default function ChatPage() {
 
                                 <button
                                     onClick={handleAcceptCall}
-                                    disabled={callLoading}
+                                    disabled={callLoading || !!activeCall}
                                     className="flex-1 rounded-lg bg-green-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-green-700 disabled:cursor-not-allowed disabled:opacity-50"
                                 >
                                     {callLoading ? "Please wait..." : "Accept"}
@@ -878,10 +1051,77 @@ export default function ChatPage() {
 
             )}
 
+            {/* Active call panel */}
+
+            {activeCall && (
+
+                <div className="absolute bottom-6 right-5 z-30 w-80 rounded-xl border border-gray-200 bg-white p-5 shadow-xl">
+
+                    <div className="flex items-center gap-3">
+
+                        <div className="flex h-12 w-12 items-center justify-center rounded-full bg-green-100 text-2xl">
+                            📞
+                        </div>
+
+                        <div>
+
+                            <p className="font-semibold text-gray-900">
+                                Audio call
+                            </p>
+
+                            <p className="text-sm text-gray-600">
+                                {activeCall.callerUsername === currentUsername
+                                    ? activeCall.recipientUsername
+                                    : activeCall.callerUsername}
+                            </p>
+
+                            <p className="text-xs text-gray-500">
+                                {callState}
+                            </p>
+
+                        </div>
+
+                    </div>
+
+                    {webRTCError && (
+
+                        <p className="mt-3 text-sm text-red-600">
+                            {webRTCError}
+                        </p>
+
+                    )}
+
+                    <div className="mt-5 flex gap-3">
+
+                        <button
+                            type="button"
+                            onClick={toggleMute}
+                            disabled={activeCall.status !== "ACCEPTED"}
+                            className="flex-1 rounded-lg bg-gray-100 px-4 py-2 text-sm font-semibold text-gray-800 hover:bg-gray-200 disabled:opacity-50"
+                        >
+                            {isMuted ? "Unmute" : "Mute"}
+                        </button>
+
+                        <button
+                            type="button"
+                            onClick={handleEndCall}
+                            disabled={callLoading}
+                            className="flex-1 rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+                        >
+                            End call
+                        </button>
+
+                    </div>
+
+                </div>
+
+            )}
+
             {/* Logout */}
 
             <button
                 onClick={() => {
+                    cleanup();
                     logout();
                     router.replace("/login");
                 }}
